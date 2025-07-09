@@ -12,6 +12,7 @@ import (
 
 	"github.com/DataDog/datadog-go/statsd"
 	_ "github.com/ClickHouse/clickhouse-go/v2"
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
 )
 
@@ -37,7 +38,7 @@ func main() {
 	configFile := flag.String("config", "", "Configuration file path")
 	connectionName := flag.String("connection", "", "Connection name from config file")
 	pgURI := flag.String("uri", "", "Database connection URI (for backward compatibility)")
-	dbType := flag.String("type", "postgres", "Database type: postgres or clickhouse")
+	dbType := flag.String("type", "postgres", "Database type: postgres, clickhouse or mysql")
 	query := flag.String("query", "SELECT 1", "Query to execute for testing")
 	timeout := flag.Int("timeout", defaultTimeout, "Connection timeout in seconds")
 	statsdAddr := flag.String("statsd", "127.0.0.1:8125", "StatsD server address")
@@ -153,6 +154,8 @@ func openDatabase(dbType, uri string) (*sql.DB, error) {
 		return sql.Open("clickhouse", uri)
 	case "postgres":
 		return sql.Open("postgres", uri)
+	case "mysql":
+		return sql.Open("mysql", uri)
 	default:
 		return nil, fmt.Errorf("unsupported database type: %s", dbType)
 	}
