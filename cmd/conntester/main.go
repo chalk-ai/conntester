@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DataDog/datadog-go/statsd"
+	_ "github.com/ClickHouse/clickhouse-go/v2"
 	_ "github.com/lib/pq"
 )
 
@@ -24,20 +25,77 @@ const (
 	defaultTimeout = 5
 )
 
+type DatabaseConnection struct {
+	db         *sql.DB
+	dbType     string
+	query      string
+	persistent bool
+}
+
 func main() {
 	// Parse command line arguments
-	pgURI := flag.String("uri", "", "PostgreSQL connection URI (required)")
+	configFile := flag.String("config", "", "Configuration file path")
+	connectionName := flag.String("connection", "", "Connection name from config file")
+	pgURI := flag.String("uri", "", "Database connection URI (for backward compatibility)")
+	dbType := flag.String("type", "postgres", "Database type: postgres or clickhouse")
+	query := flag.String("query", "SELECT 1", "Query to execute for testing")
 	timeout := flag.Int("timeout", defaultTimeout, "Connection timeout in seconds")
 	statsdAddr := flag.String("statsd", "127.0.0.1:8125", "StatsD server address")
 	repeat := flag.Float64("repeat", 0, "Repeat delay in seconds (0 = no repeat, default 1 second if used without value)")
 	tags := flag.String("tags", "", "Custom tags in format k:v,k:v to add to metrics")
+	persistent := flag.Bool("persistent", false, "Keep connection open between tests")
 	flag.Parse()
 
-	// Validate required parameters
-	if *pgURI == "" {
-		fmt.Println("Error: PostgreSQL URI is required")
-		flag.Usage()
-		os.Exit(1)
+	// Parse custom tags early since we might need to append to them
+	customTags := parseTags(*tags)
+
+	var conn Connection
+	
+	// Check if using config file
+	if *configFile != "" {
+		if *connectionName == "" {
+			fmt.Println("Error: Connection name is required when using config file")
+			flag.Usage()
+			os.Exit(1)
+		}
+
+		config, err := loadConfig(*configFile)
+		if err != nil {
+			log.Fatalf("Failed to load config: %v", err)
+		}
+
+		// Find the connection in config
+		found := false
+		for _, c := range config.Connections {
+			if c.Name == *connectionName {
+				conn = c
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			log.Fatalf("Connection '%s' not found in config file", *connectionName)
+		}
+
+		// Add connection name to tags
+		customTags = append(customTags, fmt.Sprintf("connection:%s", conn.Name))
+	} else {
+		// Use command line arguments (backward compatibility)
+		if *pgURI == "" {
+			fmt.Println("Error: Database URI is required")
+			flag.Usage()
+			os.Exit(1)
+		}
+
+		conn = Connection{
+			Name:       "cli",
+			URI:        *pgURI,
+			Type:       *dbType,
+			Query:      *query,
+			Timeout:    time.Duration(*timeout) * time.Second,
+			Persistent: *persistent,
+		}
 	}
 
 	// Initialize StatsD client
@@ -50,14 +108,20 @@ func main() {
 	// Set client namespace prefix
 	client.Namespace = ""
 
-	// Parse custom tags
-	customTags := parseTags(*tags)
+	// Create database connection wrapper
+	dbConn := &DatabaseConnection{
+		dbType:     conn.Type,
+		query:      conn.Query,
+		persistent: conn.Persistent,
+	}
 
 	// Test the connection once or repeatedly
-	if *repeat > 0 {
-		// If repeat is specified but very small, default to 1 second
+	if *repeat > 0 || (conn.Interval > 0) {
+		// Use interval from config if available, otherwise use repeat flag
 		delay := *repeat
-		if delay < 0.001 {
+		if conn.Interval > 0 {
+			delay = conn.Interval.Seconds()
+		} else if delay < 0.001 {
 			delay = 1.0
 		}
 		
@@ -68,11 +132,11 @@ func main() {
 		for {
 			select {
 			case <-ticker.C:
-				runConnectionTest(*pgURI, *timeout, client, customTags)
+				runConnectionTest(dbConn, conn.URI, int(conn.Timeout.Seconds()), client, customTags)
 			}
 		}
 	} else {
-		success, _ := runConnectionTest(*pgURI, *timeout, client, customTags)
+		success, _ := runConnectionTest(dbConn, conn.URI, int(conn.Timeout.Seconds()), client, customTags)
 
 		if success {
 			os.Exit(0)
@@ -82,7 +146,19 @@ func main() {
 	}
 }
 
-func testConnection(pgURI string, timeoutSeconds int, client *statsd.Client, customTags []string) (bool, time.Duration, time.Duration) {
+func openDatabase(dbType, uri string) (*sql.DB, error) {
+	switch dbType {
+	case "clickhouse":
+		// Parse ClickHouse connection string
+		return sql.Open("clickhouse", uri)
+	case "postgres":
+		return sql.Open("postgres", uri)
+	default:
+		return nil, fmt.Errorf("unsupported database type: %s", dbType)
+	}
+}
+
+func testConnection(dbConn *DatabaseConnection, uri string, timeoutSeconds int, client *statsd.Client, customTags []string) (bool, time.Duration, time.Duration) {
 	// Create a context with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
@@ -90,38 +166,30 @@ func testConnection(pgURI string, timeoutSeconds int, client *statsd.Client, cus
 	// Record start time
 	startTime := time.Now()
 
-	// Open connection
-	db, err := sql.Open("postgres", pgURI)
-	if err != nil {
-		log.Printf("Failed to create database connection: %v", err)
-
-		// Use a copy of customTags to avoid modifying the original
-		tags := make([]string, len(customTags))
-		copy(tags, customTags)
-		
-		// Emit metric with status:failure
-		statusAdded := false
-		for i, tag := range tags {
-			if strings.HasPrefix(tag, "status:") {
-				tags[i] = "status:failure"
-				statusAdded = true
-				break
+	var err error
+	
+	// Open connection if not persistent or if connection is nil
+	if !dbConn.persistent || dbConn.db == nil {
+		dbConn.db, err = openDatabase(dbConn.dbType, uri)
+		if err != nil {
+			log.Printf("Failed to create database connection: %v", err)
+			
+			// Emit failure metric
+			tags := makeTagsWithStatus(customTags, "failure")
+			if emitErr := client.Incr(attemptCountMetric, tags, 1); emitErr != nil {
+				log.Printf("Failed to emit failure metric: %v", emitErr)
 			}
+			return false, time.Since(startTime), 0
 		}
 		
-		if !statusAdded {
-			tags = append(tags, "status:failure")
+		// Close connection after test if not persistent
+		if !dbConn.persistent {
+			defer dbConn.db.Close()
 		}
-		
-		if emitErr := client.Incr(attemptCountMetric, tags, 1); emitErr != nil {
-			log.Printf("Failed to emit failure metric: %v", emitErr)
-		}
-		return false, time.Since(startTime), 0
 	}
-	defer db.Close()
 
 	// Ping to verify connection is successful and calculate connection time
-	err = db.PingContext(ctx)
+	err = dbConn.db.PingContext(ctx)
 
 	// Calculate elapsed time
 	elapsedTime := time.Since(startTime)
@@ -132,25 +200,16 @@ func testConnection(pgURI string, timeoutSeconds int, client *statsd.Client, cus
 	if !success {
 		status = "failure"
 		log.Printf("Connection failed: %v", err)
-	}
-
-	// Use a copy of customTags to avoid modifying the original
-	tags := make([]string, len(customTags))
-	copy(tags, customTags)
-	
-	// Add or replace status tag
-	statusAdded := false
-	for i, tag := range tags {
-		if strings.HasPrefix(tag, "status:") {
-			tags[i] = fmt.Sprintf("status:%s", status)
-			statusAdded = true
-			break
+		
+		// If persistent connection failed, reset it
+		if dbConn.persistent && dbConn.db != nil {
+			dbConn.db.Close()
+			dbConn.db = nil
 		}
 	}
-	
-	if !statusAdded {
-		tags = append(tags, fmt.Sprintf("status:%s", status))
-	}
+
+	// Record connection metrics
+	tags := makeTagsWithStatus(customTags, status)
 
 	// Record connection latency as distribution
 	if err := client.Distribution(connectionLatencyMetric, elapsedTime.Seconds(), tags, 1); err != nil {
@@ -166,29 +225,19 @@ func testConnection(pgURI string, timeoutSeconds int, client *statsd.Client, cus
 	var queryLatency time.Duration
 	if success {
 		queryStart := time.Now()
-		var testResult int
-		err = db.QueryRowContext(ctx, "SELECT 1").Scan(&testResult)
+		
+		// Execute the custom query
+		rows, err := dbConn.db.QueryContext(ctx, dbConn.query)
+		if err == nil {
+			rows.Close()
+		}
+		
 		queryLatency = time.Since(queryStart)
 		
 		if err != nil {
 			log.Printf("Test query failed: %v", err)
 			// Query failed, but connection was successful
-			queryTags := make([]string, len(customTags))
-			copy(queryTags, customTags)
-			
-			// Add query status failure
-			queryStatusAdded := false
-			for i, tag := range queryTags {
-				if strings.HasPrefix(tag, "status:") {
-					queryTags[i] = "status:query_failure"
-					queryStatusAdded = true
-					break
-				}
-			}
-			
-			if !queryStatusAdded {
-				queryTags = append(queryTags, "status:query_failure")
-			}
+			queryTags := makeTagsWithStatus(customTags, "query_failure")
 			
 			// Record query latency even on failure
 			if err := client.Distribution(queryLatencyMetric, queryLatency.Seconds(), queryTags, 1); err != nil {
@@ -196,22 +245,7 @@ func testConnection(pgURI string, timeoutSeconds int, client *statsd.Client, cus
 			}
 		} else {
 			// Query successful
-			queryTags := make([]string, len(customTags))
-			copy(queryTags, customTags)
-			
-			// Add query status success
-			queryStatusAdded := false
-			for i, tag := range queryTags {
-				if strings.HasPrefix(tag, "status:") {
-					queryTags[i] = "status:success"
-					queryStatusAdded = true
-					break
-				}
-			}
-			
-			if !queryStatusAdded {
-				queryTags = append(queryTags, "status:success")
-			}
+			queryTags := makeTagsWithStatus(customTags, "success")
 			
 			// Record query latency
 			if err := client.Distribution(queryLatencyMetric, queryLatency.Seconds(), queryTags, 1); err != nil {
@@ -223,8 +257,8 @@ func testConnection(pgURI string, timeoutSeconds int, client *statsd.Client, cus
 	return success, elapsedTime, queryLatency
 }
 
-func runConnectionTest(pgURI string, timeoutSeconds int, client *statsd.Client, customTags []string) (bool, time.Duration) {
-	success, latency, queryLatency := testConnection(pgURI, timeoutSeconds, client, customTags)
+func runConnectionTest(dbConn *DatabaseConnection, uri string, timeoutSeconds int, client *statsd.Client, customTags []string) (bool, time.Duration) {
+	success, latency, queryLatency := testConnection(dbConn, uri, timeoutSeconds, client, customTags)
 
 	if success {
 		if queryLatency > 0 {
@@ -262,4 +296,26 @@ func parseTags(tagsStr string) []string {
 	}
 	
 	return result
+}
+
+// makeTagsWithStatus creates a copy of tags and adds/replaces the status tag
+func makeTagsWithStatus(customTags []string, status string) []string {
+	tags := make([]string, len(customTags))
+	copy(tags, customTags)
+	
+	// Add or replace status tag
+	statusAdded := false
+	for i, tag := range tags {
+		if strings.HasPrefix(tag, "status:") {
+			tags[i] = fmt.Sprintf("status:%s", status)
+			statusAdded = true
+			break
+		}
+	}
+	
+	if !statusAdded {
+		tags = append(tags, fmt.Sprintf("status:%s", status))
+	}
+	
+	return tags
 }
